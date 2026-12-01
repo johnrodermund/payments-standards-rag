@@ -64,6 +64,25 @@ def test_openai_provider_switches_model_and_key_parameter():
     assert env["API_KEY_PARAMETER"] == "/payments-rag/openai-api-key" and env["API_KEY_ENV"] == "OPENAI_API_KEY"
 
 
+def test_bedrock_mantle_provider_uses_the_function_role_and_no_stored_key():
+    t = synth(llm_provider="bedrock-mantle")
+    env = api_function(t)["Properties"]["Environment"]["Variables"]
+    assert env["LLM_PROVIDER"] == "bedrock-mantle" and env["BEDROCK_MANTLE_MODEL"] == "openai.gpt-oss-120b"
+    assert "API_KEY_PARAMETER" not in env and "API_KEY_ENV" not in env
+    assert not [s for s in statements(t) if "ssm:GetParameter" in json.dumps(s["Action"])]
+    (infer,) = [s for s in statements(t) if s["Action"] == "bedrock-mantle:CreateInference"]
+    # The resource AWS checks (seen in a live AccessDenied): the account's default bedrock-mantle project.
+    assert "bedrock-mantle:us-east-2:123456789012:project/default" in json.dumps(infer["Resource"])
+    (bearer,) = [s for s in statements(t) if s["Action"] == "bedrock-mantle:CallWithBearerToken"]
+    assert bearer["Resource"] == "*"
+    assert "bedrock:" not in json.dumps([s["Action"] for s in statements(t)])  # mantle's own actions, nothing broader
+    assert "ApiKeyParameter" not in t.to_json()["Outputs"]
+
+
+def test_other_providers_get_no_bedrock_permissions(default):
+    assert "bedrock" not in json.dumps([s["Action"] for s in statements(default)])
+
+
 def test_bad_provider_fails_at_synth_time():
     with pytest.raises(ValueError, match="llm_provider"):
         synth(llm_provider="azure")

@@ -1,6 +1,7 @@
-"""Provider backends for answer generation: the Claude API, Amazon Bedrock (Converse API) and OpenAI (Responses API).
+"""Provider backends for answer generation: the Claude API, Amazon Bedrock (Converse API), OpenAI (Responses API)
+and Bedrock's bedrock-mantle endpoint (the same Responses API, signed with AWS credentials).
 
-`LLM_PROVIDER` picks one ("anthropic", the default, "bedrock" or "openai"). Both sit behind the same small interface so
+`LLM_PROVIDER` picks one ("anthropic", the default, "bedrock", "openai" or "bedrock-mantle"). All sit behind the same small interface so
 everything around them (response cache, replay-only mode, spend cap, citation checks, audit, tracing) is shared:
 
     build_request(system, messages, max_tokens) -> dict    exactly what is sent; also the cache key
@@ -24,16 +25,20 @@ Differences to be aware of (not hidden):
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
+import re
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 log = logging.getLogger("payments_rag.llm")
 
 ANTHROPIC_DEFAULT_MODEL = "claude-haiku-5-5"
-PROVIDERS = ("anthropic", "bedrock", "openai")
+PROVIDERS = ("anthropic", "bedrock", "openai", "bedrock-mantle")
 OPENAI_DEFAULT_MODEL = "gpt-6-luna"
+BEDROCK_MANTLE_DEFAULT_MODEL = "openai.gpt-oss-120b"
+LENTICULAR_CITATION = re.compile(r"【(\d+)[^】]*】")
 # Responses API incomplete reasons -> the Claude API stop-reason vocabulary.
 OPENAI_INCOMPLETE = {"max_output_tokens": "max_tokens", "content_filter": "refusal"}
 
@@ -212,10 +217,13 @@ class OpenAIBackend:
         }
 
     def send(self, request: dict[str, Any]) -> BackendResponse:
+        return self._send_with(self.client, request)
+
+    def _send_with(self, client: Any, request: dict[str, Any]) -> BackendResponse:
         import openai
 
         try:
-            response = self.client.responses.create(**request)
+            response = client.responses.create(**request)
         except (openai.RateLimitError, openai.InternalServerError, openai.APITimeoutError, openai.APIConnectionError) as exc:
             raise LLMUnavailableError(f"OpenAI {type(exc).__name__} (after retries)") from exc
         except openai.APIStatusError as exc:  # 400/401/403/404: key, model access, model id or request shape
@@ -235,6 +243,76 @@ class OpenAIBackend:
         )
 
 
+def _short_term_bedrock_key(region: str) -> str:
+    """A short-term Bedrock API key signed locally from the AWS credentials in use (no network call). It
+    carries the signer's IAM permissions, works only in `region`, and expires with the credentials or after
+    15 minutes, whichever is sooner."""
+    from datetime import timedelta
+
+    from aws_bedrock_token_generator import provide_token
+
+    return provide_token(region=region, expiry=timedelta(minutes=15))
+
+
+class BedrockMantleBackend(OpenAIBackend):
+    """Bedrock's `bedrock-mantle` endpoint: the same Responses API request as OpenAIBackend, sent to
+    https://bedrock-mantle.<region>.api.aws/v1 and authenticated with a short-term Bedrock API key made from
+    the AWS credentials (the Lambda role, a profile or SSO). No key is stored anywhere; a fresh one is signed
+    for every call, so it can never outlive the credentials behind it.
+
+    Model ids are Bedrock's (`openai.gpt-oss-120b`, the default). On this account the endpoint lists more
+    models than it will serve: GPT-6 and Claude models answer "not available for this account", so check a
+    model with one call before switching to it."""
+
+    name = "bedrock-mantle"
+
+    def __init__(
+        self,
+        client: Any | None = None,
+        model: str | None = None,
+        region: str | None = None,
+        token_provider: Any | None = None,
+    ):
+        super().__init__(client=client, model=model or os.environ.get("BEDROCK_MANTLE_MODEL", BEDROCK_MANTLE_DEFAULT_MODEL))
+        self._region = region or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
+        if not self._region:
+            raise ValueError("AWS_REGION is not set; bedrock-mantle is a regional endpoint and its keys are region-bound.")
+        self._token_provider = token_provider or (lambda: _short_term_bedrock_key(self._region))
+
+    @property
+    def client(self) -> Any:
+        if self._client is None:
+            import openai
+
+            # The real key is attached per call (see send); this placeholder is never sent.
+            self._client = openai.OpenAI(
+                api_key="unused", base_url=f"https://bedrock-mantle.{self._region}.api.aws/v1", **_client_limits()
+            )
+        return self._client
+
+    def build_request(self, system: str, messages: list[dict[str, Any]], max_tokens: int) -> dict[str, Any]:
+        # bedrock-mantle silently ignores `instructions` (checked live 2026-12-01), which dropped the citation and
+        # passages-are-data rules. The system prompt goes first in `input` as a developer message instead.
+        request = super().build_request(system, messages, max_tokens)
+        del request["instructions"]
+        request["input"] = [{"role": "developer", "content": system}, *messages]
+        return request
+
+    def send(self, request: dict[str, Any]) -> BackendResponse:
+        try:
+            key = self._token_provider()
+        except Exception as exc:  # no credentials, expired SSO session, missing dependency
+            raise LLMUnavailableError(f"Bedrock Mantle: no AWS credentials to sign a key ({type(exc).__name__})") from exc
+        signed = self.client.with_options(api_key=key)
+        try:
+            response = self._send_with(signed, request)
+        except LLMUnavailableError as exc:
+            raise LLMUnavailableError(str(exc).replace("OpenAI", "Bedrock Mantle", 1)) from exc.__cause__
+        # gpt-oss cites as 【1】 (or 【1†L3-L5】), its trained style, even when told to write [1]. Rewrite to [1] so the
+        # citation check can read it; that check still rejects any number that is not a retrieved passage.
+        return dataclasses.replace(response, text=LENTICULAR_CITATION.sub(r"[\1]", response.text))
+
+
 def make_backend(provider: str | None = None, **kwargs: Any) -> LLMBackend:
     """Backend for `provider` (default: LLM_PROVIDER, else "anthropic")."""
     provider = (provider or os.environ.get("LLM_PROVIDER") or "anthropic").lower()
@@ -244,4 +322,6 @@ def make_backend(provider: str | None = None, **kwargs: Any) -> LLMBackend:
         return BedrockBackend(**kwargs)
     if provider == "openai":
         return OpenAIBackend(**kwargs)
+    if provider == "bedrock-mantle":
+        return BedrockMantleBackend(**kwargs)
     raise ValueError(f"unknown LLM_PROVIDER {provider!r}; use one of {PROVIDERS}")

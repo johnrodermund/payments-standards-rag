@@ -17,6 +17,7 @@ dependencies = [
     "boto3>=1.35",
     "openai>=3.57.0",
     "mangum>=0.22.0",
+    "aws-bedrock-token-generator>=1.1.0",
 ]
 
 [dependency-groups]

@@ -11,7 +11,7 @@ This README states only what has been built and run. What is missing is listed p
 | Ingestion: parse, chunk, validate, embed, store | Built and run |
 | Hybrid retrieval (vector + BM25 + name/intent ranking) | Built and measured |
 | Interbank flows (4, hand-written, cited) and `GET /flows` | Built and tested; the flows file awaits a fact review by its owner (see [Flows](#design-decisions)) |
-| `POST /ask` with cited answers and human escalation | Built and run live against Claude |
+| `POST /ask` with cited answers and human escalation | Built and run live against Claude locally; running live on AWS on Amazon Bedrock (`openai.gpt-oss-120b`) since 2026-12-01 |
 | Audit log (every question, answer and source) | Built and tested; verified on a real database |
 | Prompt-injection defence and a test set | Built and run live, results below |
 | Golden set, scoring and a CI gate | Built; the retrieval gate runs in CI, the LLM-scored part ran locally only |
@@ -21,15 +21,16 @@ This README states only what has been built and run. What is missing is listed p
 | LangSmith tracing (same spans, over OpenTelemetry) | Built; one synthetic trace verified in LangSmith (run types, nesting, tokens and cost shown). On in the live deployment once its key parameter exists; sends full question, passage and answer text |
 | Async ingest endpoint (`POST /ingest`, job status) | Built; verified against the real database |
 | Container image | Built and run locally: starts healthy, ingests through `POST /ingest`, answers a recorded question in replay-only mode |
-| Serverless AWS stack (CDK: CloudFront, Lambda container, DynamoDB) | **Deployed 2026-11-27** in us-east-2, on OpenAI GPT-6 Luna. Smoke-tested live: page, flows, two cited answers (10.8 s cold, 1.9 s warm), escalation, unsigned POST refused (403), audit chain verified, spend recorded. See [infra/README.md](infra/README.md). Replaces the Fargate stack below |
-| Web page (question box, cited answer, escalation state, flows list) | Built and tested (strict CSP, text-only rendering); not yet served publicly |
+| Serverless AWS stack (CDK: CloudFront, Lambda container, DynamoDB) | **Deployed 2026-11-27** in us-east-2, on OpenAI GPT-6 Luna; switched to Bedrock `openai.gpt-oss-120b` on 2026-12-01 (live checks: two cited answers, one escalation, all recorded in the audit log). First smoke test: page, flows, two cited answers (10.8 s cold, 1.9 s warm), escalation, unsigned POST refused (403), audit chain verified, spend recorded. See [infra/README.md](infra/README.md). Replaces the Fargate stack below |
+| Web page (question box, cited answer, escalation state, flows list) | Built and tested (strict CSP, text-only rendering); served live behind CloudFront (smoke-tested 2026-11-27) |
 | In-memory search index (for Lambda) | Built; the retrieval gate on it reproduces the Postgres numbers exactly |
-| DynamoDB audit log, monthly spend cap, per-visitor rate limit | Built and tested against a DynamoDB emulator (moto); not yet run in AWS |
-| OpenAI generation backend (`gpt-6-luna`) | Built; compared with Claude Haiku on the golden set ([comparison](docs/model-comparison-2026-11-25.md)); Claude stays the default |
-| Earlier AWS stack (CDK: ECS Fargate, ALB, RDS PostgreSQL) | Deployed once on 2026-11-21 (us-east-2, replay mode, open to one IP only), exercised, then destroyed; replaced by the serverless stack (see [Deployed run](#deployed-run-2026-11-21)) |
+| DynamoDB audit log, monthly spend cap, per-visitor rate limit | Built and tested against a DynamoDB emulator (moto); running in the live deployment (audit chain verified and spend recorded in the 2026-11-27 smoke test) |
+| OpenAI generation backend (`gpt-6-luna`) | Built; compared with Claude Haiku on the golden set ([comparison](docs/model-comparison-2026-11-25.md)); ran live 2026-11-27 to 2026-12-01; Claude stays the default in code |
+| Bedrock Mantle generation backend (`openai.gpt-oss-120b`) | Built and **running live**; no stored key (the Lambda signs a short-term Bedrock key from its role). Golden set: 52/54 answered, 11/11 unanswerable escalated, faithfulness 0.880 against 0.915 for GPT-6 Luna ([comparison](docs/model-comparison-2026-12-01.md)) |
+| Earlier AWS stack (CDK: ECS Fargate, ALB, RDS PostgreSQL) | Deployed once on 2026-11-21 (us-east-2, replay mode, open to one IP only), exercised, then destroyed; replaced by the serverless stack (see [Earlier deployed run](#earlier-deployed-run-2026-11-21-fargate-destroyed)) |
 | Public, always-on deployment | **Live** behind CloudFront, with a $5 monthly model cap and per-visitor rate limits. No custom domain or WAF yet. Alarm emails are not subscribed yet |
 | Recorded run against the deployed service | `evals/demo/deployed_run.json` (replay mode; one question had no recording) |
-| Amazon Bedrock generation backend (Converse API) | Built; tested with a stubbed client only, **never run against live Bedrock** (see [Provider](#provider-and-why)) |
+| Amazon Bedrock generation backend (Converse API) | Built; tested with a stubbed client only, never run live: this account's Converse quotas are 0 (see [Provider](#provider-and-why)) |
 | Azure OpenAI backend | **Not built** |
 
 ## Architecture
@@ -56,12 +57,14 @@ question ─► FastAPI /ask ─► hybrid retrieval ─► passage screening �
 
 ## Provider and why
 
-- **Generation:** Claude API, `claude-haiku-5-5`, effort low, 700 max output tokens.
+- **Generation:** Claude API, `claude-haiku-5-5`, effort low, 700 max output tokens, is the default in code and in local evals. The live AWS deployment runs `openai.gpt-oss-120b` on Amazon Bedrock's `bedrock-mantle` endpoint (`llm_provider` in `infra/cdk.json`; see the [comparison](docs/model-comparison-2026-12-01.md)). It replaced OpenAI `gpt-6-luna` on 2026-12-01 to run on Bedrock with no stored model key; it is slightly less faithful and about twice the cost per question.
 - **Embeddings:** local `BAAI/bge-small-en-v1.5` (quantised, 384 dimensions) through `fastembed`. No API, no per-call cost. The model name and dimension are stored in the database and mixing is refused.
 - **Eval judge:** TypeSafe JEV (a separate model family from the generator, so the generator does not grade itself). A Claude judge is also implemented but was not used.
-- **Bedrock:** the original plan was AWS Bedrock. On this new AWS account every Bedrock inference quota is 0 (an account-level restriction that needs an Anthropic use-case form and a support case), so **no Bedrock call has ever been made and no Bedrock result is reported here**. The backend itself exists and is selected with `LLM_PROVIDER=bedrock`: it calls the Converse API on `bedrock-runtime` with `maxTokens` always set, adaptive retries, credentials from the standard AWS chain (profile, SSO or an ECS task role, so no keys in code), and the same response cache, replay-only mode, spend cap, citation checks, audit log and tracing as the Claude API path. It is tested with botocore's `Stubber` on a real boto3 client, which validates each request and response against AWS's API model, so the request and response shapes are checked but real behaviour is not. Known differences from the Claude API path: the `effort: low` setting is not sent to Bedrock, so answers from the two providers may differ; the model id is not defaulted (`BEDROCK_GENERATION_MODEL_ID`, an inference-profile id from `aws bedrock list-inference-profiles`); and prices are not guessed (set `LLM_PRICES`, otherwise a deliberately high fallback price makes the spend cap trip early). Embeddings stay local; there is no Bedrock embedding backend.
+- **Bedrock:** the live model runs on Bedrock, but not through the Converse API.
+  - **`bedrock-mantle` (live, `LLM_PROVIDER=bedrock-mantle`):** Bedrock's OpenAI-compatible endpoint. The request is the same Responses API call as the OpenAI backend, signed per call with a short-term Bedrock key made from the AWS credentials. On this account the endpoint lists GPT-6 and Claude models but refuses them ("not available for this account"); `openai.gpt-oss-120b` is the one that answers. Two endpoint quirks are handled in the backend: the endpoint silently drops the Responses `instructions` field, so the system prompt goes in as a developer message, and gpt-oss cites as `【1】`, rewritten to `[1]` before the citation check.
+  - **Converse API (`LLM_PROVIDER=bedrock`):** the original plan. On this account every `bedrock-runtime` inference quota for current Claude and GPT models is 0 in all US regions, so **no Converse call has been made and no Converse result is reported here**. That backend is selected with `LLM_PROVIDER=bedrock`: it calls the Converse API on `bedrock-runtime` with `maxTokens` always set, adaptive retries, credentials from the standard AWS chain (profile, SSO or an ECS task role, so no keys in code), and the same response cache, replay-only mode, spend cap, citation checks, audit log and tracing as the Claude API path. It is tested with botocore's `Stubber` on a real boto3 client, which validates each request and response against AWS's API model, so the request and response shapes are checked but real behaviour is not. Known differences from the Claude API path: the `effort: low` setting is not sent to Bedrock, so answers from the two providers may differ; the model id is not defaulted (`BEDROCK_GENERATION_MODEL_ID`, an inference-profile id from `aws bedrock list-inference-profiles`); and prices are not guessed (set `LLM_PRICES`, otherwise a deliberately high fallback price makes the spend cap trip early). Embeddings stay local; there is no Bedrock embedding backend.
 - **Azure OpenAI:** not built.
-- Keys are read from environment variables only (`ANTHROPIC_API_KEY`, `TYPESAFE_API_KEY`).
+- Keys are read from environment variables only (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `TYPESAFE_API_KEY`). In AWS the live provider needs no model key; for the API-key providers it comes from an SSM SecureString parameter.
 
 ## Design decisions
 
@@ -243,7 +246,14 @@ curl -s -X POST localhost:8000/ingest -H "authorization: Bearer $INGEST_API_TOKE
 curl -s localhost:8000/ingest/<job_id> -H "authorization: Bearer $INGEST_API_TOKEN"
 ```
 
-To use Bedrock instead of the Claude API (not yet exercised live; the check below makes one billed call):
+To use Bedrock's `bedrock-mantle` endpoint (what the live stack runs; an `aws login` profile also needs `botocore[crt]` locally):
+
+```
+export LLM_PROVIDER=bedrock-mantle AWS_PROFILE=<profile> AWS_REGION=us-east-2   # BEDROCK_MANTLE_MODEL defaults to openai.gpt-oss-120b
+uv run --with "botocore[crt]" uvicorn payments_rag.api.main:app --port 8000
+```
+
+To use the Bedrock Converse API instead (never exercised live: this account's quotas are 0; the check below makes one billed call):
 
 ```
 export LLM_PROVIDER=bedrock AWS_REGION=<region> BEDROCK_GENERATION_MODEL_ID=<inference-profile id>
@@ -272,11 +282,13 @@ The compose `app` service was only verified to serve `/health` at the scaffold s
 
 ## Tests and CI
 
-309 tests. CI (`.github/workflows/ci.yml`) runs lint and tests, then downloads and hash-verifies the ISO source, builds the index and runs the retrieval and confidence gate on every push. The LLM-scored eval (faithfulness, relevancy, behaviour) runs only when `ANTHROPIC_API_KEY` and the judge key are repository secrets, and is skipped with a warning otherwise. The gate fails the build if any metric is below its minimum in `evals/thresholds.json`. A deliberately reversed-ranking retriever failed the retrieval gate (MRR 0.23), which is why hit@1 and MRR are gated and not hit@5 alone.
+466 tests in the main suite (33 skip without a database or keys) and 23 stack tests. CI (`.github/workflows/ci.yml`) runs lint and tests, then downloads and hash-verifies the ISO source, builds the index and runs the retrieval and confidence gate on every push. The LLM-scored eval (faithfulness, relevancy, behaviour) runs only when `ANTHROPIC_API_KEY` and the judge key are repository secrets, and is skipped with a warning otherwise. The gate fails the build if any metric is below its minimum in `evals/thresholds.json`. A deliberately reversed-ranking retriever failed the retrieval gate (MRR 0.23), which is why hit@1 and MRR are gated and not hit@5 alone.
 
-## Deployed run (2026-11-21)
+## Earlier deployed run (2026-11-21, Fargate, destroyed)
 
-**Demo:** there is no live URL (the stack was torn down to stop costs). The [recorded demo transcript](evals/demo/DEMO.md) shows real answers, sources and escalations from the deployed service, and the [raw responses](evals/demo/deployed_run.json) are in the repository.
+This section covers the first, Fargate-based deployment. The current live deployment is the serverless stack (see [Status](#status) and [infra/README.md](infra/README.md)).
+
+**Demo:** the [recorded demo transcript](evals/demo/DEMO.md) shows real answers, sources and escalations from the deployed service, and the [raw responses](evals/demo/deployed_run.json) are in the repository.
 
 The stack in `infra/` was deployed once to AWS (us-east-2), used for about 25 minutes, and destroyed; nothing from it is running. It ran in **replay mode**, so the service made no model calls: answers were replayed from earlier recordings of live Claude runs. The load balancer accepted traffic only from the operator's IP.
 
@@ -294,8 +306,8 @@ The full responses are in `evals/demo/deployed_run.json`, produced by `evals/dem
 
 - **Traces for ingestion and the evals.** Only `/ask` is traced; tracing against an authenticated Phoenix is untested.
 - **Scheduled drift runs and a real-traffic baseline.** The drift check exists but nothing runs it on a schedule, and it has no real traffic to check yet.
-- **A standing cloud deployment.** The stack was deployed and verified once, then destroyed (see above); there is no public URL. Untested on AWS: Claude API mode, Bedrock mode, HTTPS, task restarts.
-- **Live Bedrock verification and results.** The backend is built but unproven against the real service until the account quotas are fixed; `python -m payments_rag.llm.bedrock_check` makes one tiny billed call to confirm it. A golden-set run on both providers is the planned comparison and does not exist yet. Also not built: Azure OpenAI and Bedrock embeddings.
+- **Hardening of the live deployment.** It runs behind CloudFront with no custom domain or WAF yet, and the alarm emails are not subscribed. Not yet run on AWS: Claude API mode and Bedrock Converse mode (the live stack uses Bedrock `bedrock-mantle` with `openai.gpt-oss-120b`).
+- **Bedrock Converse verification, and better Bedrock models.** The Converse backend is unproven against the real service until the account quotas are raised; `python -m payments_rag.llm.bedrock_check` makes one tiny billed call to confirm it. GPT-6 and Claude models on `bedrock-mantle` need access enabled for the account (the error points to AWS Sales); once they answer, re-run the golden set and consider moving off gpt-oss-120b. Also not built: Azure OpenAI and Bedrock embeddings.
 - **Other sources.** A BIS report on harmonised ISO 20022 data requirements was approved but not ingested; FedNow and CBPR+ material is out of scope for licensing reasons (see `data/SOURCES.md`).
 - **Known quality gaps:** the 5 retrieval misses above, flow questions without flow wording, and the guard's paraphrase evasion.
 - **Re-recorded replay answers.** The system prompt changed with the six messages, so answers recorded before 2026-11-25 (`.cache/llm`, used by replay-only mode and the recorded demo) no longer match and need re-recording.
