@@ -31,6 +31,9 @@ PRICES: dict[str, tuple[float, float]] = {
     "claude-haiku-5-5": (0.10, 0.50),
     "gpt-6-luna": (0.10, 0.50),
     "gpt-6.1-terra": (1.0, 5.0),
+    # Bedrock (bedrock-mantle), checked 2026-12-01 from third-party price trackers, not AWS's own page: they give
+    # $0.15/$0.60 for the standard endpoint and $0.18/$0.72 for mantle. The higher pair is used so the cap errs early.
+    "openai.gpt-oss-120b": (0.18, 0.72),
 }
 FALLBACK_PRICE = (5.0, 25.0)
 CHARS_PER_TOKEN = 3  # pessimistic for English/technical text, so input is over- rather than under-estimated

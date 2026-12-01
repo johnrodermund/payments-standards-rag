@@ -38,6 +38,9 @@ PROVIDERS = {
                   "parameter": "/payments-rag/anthropic-api-key"},
     "openai": {"model_env": "OPENAI_MODEL", "model": "gpt-6-luna", "key_env": "OPENAI_API_KEY",
                "parameter": "/payments-rag/openai-api-key"},
+    # Bedrock's bedrock-mantle endpoint: no stored key. The function signs a short-term Bedrock key from its own role.
+    "bedrock-mantle": {"model_env": "BEDROCK_MANTLE_MODEL", "model": "openai.gpt-oss-120b", "key_env": "",
+                       "parameter": ""},
 }
 
 
@@ -106,13 +109,13 @@ class PaymentsRagStack(Stack):
             "LLM_BUDGET_USD": cfg["llm_budget_usd"],
             "ASK_RATE_PER_MINUTE": cfg["rate_per_minute"],
             "ASK_RATE_PER_DAY": cfg["rate_per_day"],
-            "API_KEY_PARAMETER": cfg["api_key_parameter"],
-            "API_KEY_ENV": provider["key_env"],
             # One model call must fail (releasing its budget reservation and writing its audit entry) well
             # before Lambda's 29 s timeout kills the invocation: 12 s per attempt, one retry.
             "LLM_TIMEOUT_SECONDS": "12",
             "LLM_MAX_RETRIES": "1",
         }
+        if cfg["api_key_parameter"]:
+            environment |= {"API_KEY_PARAMETER": cfg["api_key_parameter"], "API_KEY_ENV": provider["key_env"]}
         if cfg["langsmith_key_parameter"]:  # full question, passage and answer text goes to LangSmith
             environment |= {
                 "LANGSMITH_TRACING": "true",
@@ -149,15 +152,26 @@ class PaymentsRagStack(Stack):
         api.add_to_role_policy(iam.PolicyStatement(actions=["dynamodb:PutItem"], resources=[audit_entries.table_arn]))
         api.add_to_role_policy(iam.PolicyStatement(actions=["dynamodb:GetItem", "dynamodb:UpdateItem"], resources=[audit_head.table_arn]))
         api.add_to_role_policy(iam.PolicyStatement(actions=["dynamodb:UpdateItem"], resources=[spend.table_arn, rate_limits.table_arn]))
-        secret_parameters = [cfg["api_key_parameter"]] + ([cfg["langsmith_key_parameter"]] if cfg["langsmith_key_parameter"] else [])
-        api.add_to_role_policy(iam.PolicyStatement(
-            actions=["ssm:GetParameter"],
-            resources=[f"arn:aws:ssm:{self.region}:{self.account}:parameter{name}" for name in secret_parameters],
-        ))
-        api.add_to_role_policy(iam.PolicyStatement(  # SecureString with the AWS-managed aws/ssm key
-            actions=["kms:Decrypt"], resources=["*"],
-            conditions={"StringEquals": {"kms:ViaService": f"ssm.{self.region}.amazonaws.com"}},
-        ))
+        secret_parameters = [name for name in (cfg["api_key_parameter"], cfg["langsmith_key_parameter"]) if name]
+        if secret_parameters:
+            api.add_to_role_policy(iam.PolicyStatement(
+                actions=["ssm:GetParameter"],
+                resources=[f"arn:aws:ssm:{self.region}:{self.account}:parameter{name}" for name in secret_parameters],
+            ))
+            api.add_to_role_policy(iam.PolicyStatement(  # SecureString with the AWS-managed aws/ssm key
+                actions=["kms:Decrypt"], resources=["*"],
+                conditions={"StringEquals": {"kms:ViaService": f"ssm.{self.region}.amazonaws.com"}},
+            ))
+        if cfg["llm_provider"] == "bedrock-mantle":
+            # Inference on bedrock-mantle, authenticated with a short-term key the function signs from this role.
+            # Both actions and resources are the ones live AccessDenied errors named (2026-12-01): inference on the
+            # account's default mantle project, and mantle's own CallWithBearerToken on "*". No bearer-type condition:
+            # a role can only ever sign short-term keys (long-term Bedrock keys belong to IAM users).
+            api.add_to_role_policy(iam.PolicyStatement(
+                actions=["bedrock-mantle:CreateInference"],
+                resources=[f"arn:aws:bedrock-mantle:{self.region}:{self.account}:project/default"],
+            ))
+            api.add_to_role_policy(iam.PolicyStatement(actions=["bedrock-mantle:CallWithBearerToken"], resources=["*"]))
         verify.add_to_role_policy(iam.PolicyStatement(actions=["dynamodb:Query"], resources=[audit_entries.table_arn]))
         verify.add_to_role_policy(iam.PolicyStatement(actions=["dynamodb:GetItem"], resources=[audit_head.table_arn]))
         verify.add_to_role_policy(iam.PolicyStatement(actions=["dynamodb:GetItem", "dynamodb:PutItem"], resources=[audit_anchor.table_arn]))
@@ -234,7 +248,8 @@ class PaymentsRagStack(Stack):
             alarm.add_alarm_action(action)
 
         CfnOutput(self, "Url", value=f"https://{distribution.distribution_domain_name}")
-        CfnOutput(self, "ApiKeyParameter", value=cfg["api_key_parameter"])
+        if cfg["api_key_parameter"]:
+            CfnOutput(self, "ApiKeyParameter", value=cfg["api_key_parameter"])
         CfnOutput(self, "AuditEntriesTable", value=audit_entries.table_name)
         CfnOutput(self, "AuditHeadTable", value=audit_head.table_name)
         CfnOutput(self, "AuditAnchorTable", value=audit_anchor.table_name)

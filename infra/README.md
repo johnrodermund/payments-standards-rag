@@ -9,7 +9,8 @@ browser ── HTTPS ──► CloudFront ──(Origin Access Control, SigV4)�
                                                                       │  container image (Dockerfile.lambda), x86_64, 3 GB
                                                                       │  search index baked into the image
                                                                       ├─ DynamoDB: AuditEntries, AuditHead, AuditAnchor, Spend, RateLimits
-                                                                      └─ SSM Parameter Store: model API key (SecureString)
+                                                                      ├─ Bedrock (bedrock-mantle): the live model, signed with the function's own role
+                                                                      └─ SSM Parameter Store: model API key (SecureString; not used by bedrock-mantle)
 EventBridge, daily ──► AuditVerify function ──► re-walks the audit hash chain, moves the anchor
 CloudWatch alarms (API crashes, Lambda errors, throttles, audit verify failed, spend ≥ 80% of cap) ──► SNS topic ──► email
 ```
@@ -35,9 +36,9 @@ CloudWatch alarms (API crashes, Lambda errors, throttles, audit verify failed, s
 
 | Key | Default | Notes |
 |---|---|---|
-| `llm_provider` | `anthropic` in code; **`openai` in `cdk.json`** (the live deployment) | `openai` runs GPT-6 Luna (see `docs/model-comparison-2026-11-25.md`) |
-| `model` | `claude-haiku-5-5` / `gpt-6-luna` | per provider |
-| `api_key_parameter` | `/payments-rag/anthropic-api-key` / `/payments-rag/openai-api-key` | SSM SecureString name |
+| `llm_provider` | `anthropic` in code; **`bedrock-mantle` in `cdk.json`** (the live deployment) | `bedrock-mantle` runs `openai.gpt-oss-120b` on Bedrock with no stored key: the function signs a short-term Bedrock key from its role, which gets `bedrock-mantle:CreateInference` on the default mantle project and `bedrock-mantle:CallWithBearerToken` (see `docs/model-comparison-2026-12-01.md`). `openai` runs GPT-6 Luna through OpenAI (see `docs/model-comparison-2026-11-25.md`) |
+| `model` | `claude-haiku-5-5` / `gpt-6-luna` / `openai.gpt-oss-120b` | per provider. On this account bedrock-mantle refuses GPT-6 and Claude models ("not available for this account") even though it lists them |
+| `api_key_parameter` | `/payments-rag/anthropic-api-key` / `/payments-rag/openai-api-key` / none for `bedrock-mantle` | SSM SecureString name |
 | `llm_budget_usd` | `5` | monthly cap; the alarm fires at 80% |
 | `rate_per_minute`, `rate_per_day` | `10`, `100` | per visitor |
 | `memory` | `3008` | MB; more memory also means more CPU for the embedding model |
